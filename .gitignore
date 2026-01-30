@@ -3,3 +3,9 @@ out
 website/
 docs-minimind-v/
 测试.py
+MiniMind2-V/
+checkpoints/
+dataset/__pycache__
+dataset/*.parquet
+model/vision_model/clip-vit-base-patch16/
+trainer/__pycache__

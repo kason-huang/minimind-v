@@ -71,9 +71,17 @@ class MiniMindVLM(MiniMindForCausalLM):
     @staticmethod
     def get_image_embeddings(image_tensors, vision_model):
         with torch.no_grad():
-            outputs = vision_model.vision_model(pixel_values=image_tensors)
-        img_embedding = outputs.last_hidden_state[:, 1:, :].squeeze()
+            outputs = vision_model.vision_model(pixel_values=image_tensors) # 输入是图像张量 batch x channels x height x width # 输出是transformer的对象
+        img_embedding = outputs.last_hidden_state[:, 1:, :].squeeze()  # last_hidden_state的形状一般是(batch,seq_len,hidden_dim), 用[:, 1:, :] 跳过CLS token,也就是索性0,只保留patch的token; squeeze:移除维度为1的维度
         return img_embedding
+
+    # count_vision_proj 内部操作：
+    # 1. 找到 input_ids 中连续的 [34]*196 模式位置
+    #    （34 是 '@' 的 token ID）
+    # 2. 使用 VisionProj 将 vision_tensors 投影到 hidden_size
+    #    nn.Linear(768, hidden_size)  # 例如：768 → 512
+    # 3. 替换 hidden_states 中对应位置的嵌入
+    #    那个位置的 196 个 '@' 嵌入被替换为 196 个视觉 token
 
     def count_vision_proj(self, tokens, h, vision_tensors=None, seqlen=512):
         def find_indices(tokens, image_ids):
@@ -110,6 +118,61 @@ class MiniMindVLM(MiniMindForCausalLM):
             return torch.stack(new_h, dim=0)
         return h
 
+
+    """
+    完整数据流图
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ Step 1: 输入准备                                               │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ input_ids: [34, 34, ..., 34, 456, 789, ...]  # 196个'@' + 文本 │
+    │ pixel_values: (16, 1, 3, 224, 224)  # batch=16, 单图        │
+    └─────────────────────────────────────────────────────────────────┘
+                                ↓
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ Step 2: 文本嵌入                                               │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ hidden_states = embed_tokens(input_ids)                        │
+    │ shape: (16, 512, 512)  # 196个占位符都有 learned embeddings   │
+    └─────────────────────────────────────────────────────────────────┘
+                                ↓
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ Step 3: CLIP 编码                                             │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ get_image_embeddings(pixel_values[:, 0, :, :, :])              │
+    │ CLIP ViT-B/16: 224×224 → 196×768 patches                    │
+    │ 输出: (16, 196, 768)                                         │
+    └─────────────────────────────────────────────────────────────────┘
+                                ↓
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ Step 4: 跨模态投影                                             │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ VisionProj(vision_tensors)                                     │
+    │ nn.Linear(768, 512)  # 768维 → 512维（对齐LLM嵌入空间）       │
+    │ 输出: (16, 1, 196, 512)                                       │
+    └─────────────────────────────────────────────────────────────────┘
+                                ↓
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ Step 5: Token 替换                                            │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ 找到 [34]*196 在 input_ids 中的位置                           │
+    │ 替换 hidden_states[0:196] 为 vision_proj                      │
+    │                                                              │
+    │ 替换前:                                                      │
+    │   hidden_states[0:196] = text_embeddings_of_@  # (16, 196, 512) │
+    │                                                              │
+    │ 替换后:                                                      │
+    │   hidden_states[0:196] = vision_proj  # (16, 196, 512)         │
+    │                                                              │
+    │ 最终: (16, 512, 512) - 形状不变，但前196个token现在是视觉特征  │
+    └─────────────────────────────────────────────────────────────────┘
+                                ↓
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ Step 6: LLM 前向传播                                          │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ hidden_states → LLM layers → logits                           │
+    │ 视觉特征和文本特征一起在 Transformer 层中交互！                    │
+    └─────────────────────────────────────────────────────────────────┘
+    """
     def forward(self,
                 input_ids: Optional[torch.Tensor] = None,
                 attention_mask: Optional[torch.Tensor] = None,
@@ -138,11 +201,13 @@ class MiniMindVLM(MiniMindForCausalLM):
             hidden_states = self.count_vision_proj(tokens=input_ids, h=hidden_states, vision_tensors=vision_tensors,
                                                    seqlen=input_ids.shape[1])
 
+        # 位置编码
         position_embeddings = (
             self.model.freqs_cos[start_pos:start_pos + seq_length],
             self.model.freqs_sin[start_pos:start_pos + seq_length]
         )
 
+        # Transformer 层前向传播
         presents = []
         for layer_idx, (layer, past_key_value) in enumerate(zip(self.model.layers, past_key_values)):
             hidden_states, present = layer(
@@ -153,7 +218,8 @@ class MiniMindVLM(MiniMindForCausalLM):
                 attention_mask=attention_mask
             )
             presents.append(present)
-
+        
+        # 输出层
         hidden_states = self.model.norm(hidden_states)
 
         aux_loss = sum([l.mlp.aux_loss for l in self.model.layers if isinstance(l.mlp, MOEFeedForward)], hidden_states.new_zeros(1).squeeze())

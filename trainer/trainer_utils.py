@@ -75,12 +75,15 @@ def init_vlm_model(vlm_config, from_weight='pretrain_vlm', tokenizer_path='../mo
         weights = torch.load(weight_path, map_location=device)
         model.load_state_dict(weights, strict=False)
     
+    # Pretrain阶段：只训练vision_proj和最后一层，前者做图像投影，后者做图像信息融合；两者一起构成“桥梁”，让图像信息逐步融入语言理解，同时变破坏LLM已有的能力
+    # SFT阶段：除了vision_encoder之后，全部都参与训练，学习对话格式
+    # ===> 先学习图像理解能力,再学习对话交互能力
+
     # Pretrain阶段：冻结除 vision_proj 外的所有参数
     if freeze_llm:
         for name, param in model.named_parameters():
             if 'vision_proj' not in name:
                 param.requires_grad = False
-    
     # pretrain阶段：解冻最后1层
     last_layer_idx = vlm_config.num_hidden_layers - 1
     for name, param in model.model.named_parameters():

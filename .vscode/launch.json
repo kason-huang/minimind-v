@@ -1,0 +1,34 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "trian python version",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/trianer_pretrian_vlm.py",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}"
+            },
+            "args": [
+                "--epochs", "2",
+                "--from_weight", "pretrain_vlm"
+            ]
+        },
+        {
+            "name": "eval python version",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/eval_vlm.py",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}"
+            },
+            "args": [
+                "--weight", "pretrain_vlm"
+            ]
+        },
+    ]
+}
